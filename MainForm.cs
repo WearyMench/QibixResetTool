@@ -71,7 +71,8 @@ namespace QibixResetTool
             {
                 Text = "Status: Ready",
                 Location = new Point(20, 110),
-                Size = new Size(345, 20)
+                Size = new Size(345, 20),
+                AutoSize = false
             };
             this.Controls.Add(statusLabel);
 
@@ -107,7 +108,26 @@ namespace QibixResetTool
             {
                 selectedDevice = device;
                 resetButton.Enabled = !isResetting && device != null;
-                UpdateStatus($"Device selected: {device}");
+                UpdateDeviceStatus();
+            }
+        }
+
+        private void UpdateDeviceStatus()
+        {
+            if (selectedDevice == null)
+            {
+                UpdateStatus("Ready");
+                return;
+            }
+
+            bool isEnabled = DeviceManager.IsDeviceEnabled(selectedDevice);
+            if (isEnabled)
+            {
+                UpdateStatus("Enabled ✓");
+            }
+            else
+            {
+                UpdateStatus("Disabled");
             }
         }
 
@@ -115,6 +135,8 @@ namespace QibixResetTool
         {
             if (isResetting || selectedDevice == null)
                 return;
+
+            Logger.LogInfo($"Manual reset triggered for device: {selectedDevice.Description} ({selectedDevice.ComPort})");
 
             isResetting = true;
             resetButton.Enabled = false;
@@ -130,9 +152,16 @@ namespace QibixResetTool
 
             if (success)
             {
+                Logger.LogInfo("Manual reset completed successfully");
                 // Refresh device list after reset
                 await Task.Delay(2000);
                 RefreshDeviceList();
+                UpdateDeviceStatus();
+            }
+            else
+            {
+                Logger.LogError("Manual reset failed");
+                UpdateDeviceStatus();
             }
         }
 
@@ -153,6 +182,7 @@ namespace QibixResetTool
             try
             {
                 var devices = DeviceManager.GetQibixDevices();
+                Logger.LogDebug($"Refreshing device list: {devices.Count} device(s) found");
                 var currentSelection = deviceComboBox.SelectedItem as DeviceInfo;
 
                 deviceComboBox.Items.Clear();
@@ -183,6 +213,12 @@ namespace QibixResetTool
                 }
 
                 resetButton.Enabled = !isResetting && deviceComboBox.SelectedItem != null;
+                
+                // Update status display for selected device
+                if (deviceComboBox.SelectedItem != null)
+                {
+                    UpdateDeviceStatus();
+                }
             }
             catch (Exception ex)
             {
@@ -217,23 +253,42 @@ namespace QibixResetTool
 
             try
             {
-                bool isEnabled = DeviceManager.IsDeviceEnabled(selectedDevice);
-                if (!isEnabled)
+                // Check if device is missing or in error state
+                bool isPresent = DeviceManager.IsDevicePresent(selectedDevice);
+                
+                // Only check error state if device is present (IsDeviceInErrorState returns true for missing devices)
+                bool isInErrorState = isPresent && DeviceManager.IsDeviceInErrorState(selectedDevice);
+
+                if (!isPresent || isInErrorState)
                 {
-                    UpdateStatus("Device not responding, performing auto-reset...");
+                    Logger.LogWarning($"Self-healing triggered: Device missing={!isPresent}, Error state={isInErrorState}");
+                    UpdateStatus("Device missing or in error state, performing auto-reset...");
                     isResetting = true;
                     resetButton.Enabled = false;
 
-                    var progress = new Progress<string>(status => UpdateStatus(status));
-                    await DeviceManager.ResetDevice(selectedDevice, progress);
+                    // Refresh device list first to get updated device info
+                    RefreshDeviceList();
+                    
+                    // If device is still selected after refresh, try to reset it
+                    if (deviceComboBox.SelectedItem is DeviceInfo currentDevice)
+                    {
+                        selectedDevice = currentDevice;
+                        var progress = new Progress<string>(status => UpdateStatus(status));
+                        await DeviceManager.ResetDevice(selectedDevice, progress);
+                    }
+                    else
+                    {
+                        UpdateStatus("Device not found, waiting for reconnection...");
+                    }
 
                     isResetting = false;
                     resetButton.Enabled = selectedDevice != null;
+                    UpdateDeviceStatus();
                 }
             }
             catch (Exception ex)
             {
-                System.Diagnostics.Debug.WriteLine($"Self-healing error: {ex.Message}");
+                Logger.LogError($"Self-healing error: {ex.Message}");
             }
         }
 
@@ -251,9 +306,10 @@ namespace QibixResetTool
                     {
                         Directory.CreateDirectory(watchPath);
                     }
-                    catch
+                    catch (Exception ex)
                     {
-                        // May fail if no permissions, that's okay
+                        // May fail if no permissions, that's okay but log it
+                        Logger.LogWarning($"Could not create watch directory {watchPath}: {ex.Message}");
                     }
                 }
 
@@ -274,7 +330,7 @@ namespace QibixResetTool
             }
             catch (Exception ex)
             {
-                System.Diagnostics.Debug.WriteLine($"File watcher setup error: {ex.Message}");
+                Logger.LogError($"File watcher setup error: {ex.Message}");
             }
         }
 
@@ -294,7 +350,21 @@ namespace QibixResetTool
                 {
                     if (InvokeRequired)
                     {
-                        Invoke(new Action(async () => await PerformFileTriggeredReset(filePath)));
+                        // Use TaskCompletionSource to properly await async operation on UI thread
+                        var tcs = new TaskCompletionSource<object>();
+                        BeginInvoke(new Action(async () =>
+                        {
+                            try
+                            {
+                                await PerformFileTriggeredReset(filePath);
+                                tcs.SetResult(null);
+                            }
+                            catch (Exception ex)
+                            {
+                                tcs.SetException(ex);
+                            }
+                        }));
+                        await tcs.Task;
                     }
                     else
                     {
@@ -304,7 +374,7 @@ namespace QibixResetTool
             }
             catch (Exception ex)
             {
-                System.Diagnostics.Debug.WriteLine($"Error handling reset file: {ex.Message}");
+                Logger.LogError($"Error handling reset file: {ex.Message}");
             }
         }
 
@@ -312,10 +382,20 @@ namespace QibixResetTool
         {
             if (isResetting || selectedDevice == null)
             {
+                Logger.LogWarning($"File trigger detected but cannot reset: isResetting={isResetting}, selectedDevice={selectedDevice != null}");
                 // Delete file even if we can't reset
-                try { File.Delete(filePath); } catch { }
+                try 
+                { 
+                    File.Delete(filePath); 
+                } 
+                catch (Exception ex)
+                {
+                    Logger.LogError($"Error deleting reset file when reset cannot be performed: {ex.Message}");
+                }
                 return;
             }
+
+            Logger.LogInfo($"Remote trigger file detected: {filePath}");
 
             isResetting = true;
             resetButton.Enabled = false;
@@ -324,18 +404,31 @@ namespace QibixResetTool
             UpdateStatus("Remote trigger detected, resetting device...");
 
             var progress = new Progress<string>(status => UpdateStatus(status));
-            await DeviceManager.ResetDevice(selectedDevice, progress);
+            bool success = await DeviceManager.ResetDevice(selectedDevice, progress);
+            
+            if (success)
+            {
+                Logger.LogInfo("Remote trigger reset completed successfully");
+            }
+            else
+            {
+                Logger.LogError("Remote trigger reset failed");
+            }
 
             // Delete the trigger file
             try
             {
                 File.Delete(filePath);
             }
-            catch { }
+            catch (Exception ex)
+            {
+                Logger.LogError($"Error deleting reset file: {ex.Message}");
+            }
 
             isResetting = false;
             resetButton.Enabled = selectedDevice != null;
             deviceComboBox.Enabled = true;
+            UpdateDeviceStatus();
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)
